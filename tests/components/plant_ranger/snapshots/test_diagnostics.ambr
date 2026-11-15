@@ -36,6 +36,16 @@
       'pref_disable_polling': False,
       'source': 'user',
       'subentries': list([
+        dict({
+          'data': dict({
+            'mac': '**REDACTED**',
+            'plant_id': 'plant-1',
+          }),
+          'subentry_id': '01J0000000000000000000SENSR',
+          'subentry_type': 'plant',
+          'title': 'Monstera',
+          'unique_id': 'plant-1',
+        }),
       ]),
       'title': 'Home',
       'unique_id': 'team-1',

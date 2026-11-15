@@ -31,7 +31,7 @@ rules:
     comment: Pending the docs and brands pull requests, see PLAN.md
   entity-event-setup:
     status: exempt
-    comment: Entities are coordinator driven; the only subscription is an entry level state listener released on unload
+    comment: Entities are coordinator driven; the only subscription is the entry level forwarding timer released on unload
   entity-unique-id: done
   has-entity-name: done
   runtime-data: done

@@ -149,16 +149,21 @@ async def _start_plant_flow(
 
 
 def _add_plant_subentry(
-    hass: HomeAssistant, entry: MockConfigEntry, device: dr.DeviceEntry, mac: str
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    device: dr.DeviceEntry,
+    mac: str,
+    plant_id: str | None = None,
 ) -> None:
     """Link a device to a plant as the subentry flow would."""
+    plant_id = plant_id or f"plant-{mac}"
     hass.config_entries.async_add_subentry(
         entry,
         ConfigSubentry(
-            data={CONF_DEVICE_ID: device.id, CONF_MAC: mac},
+            data={CONF_MAC: mac, CONF_PLANT_ID: plant_id},
             subentry_type=SUBENTRY_TYPE_PLANT,
             title=device.name or mac,
-            unique_id=mac,
+            unique_id=plant_id,
         ),
     )
 
@@ -483,18 +488,17 @@ async def test_subentry_add_plant(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Basil"
     assert result["data"] == {
-        CONF_DEVICE_ID: basil.id,
         CONF_MAC: MOISTURE_MAC,
         CONF_PLANT_ID: NEW_PLANT_ID,
     }
-    assert result["unique_id"] == MOISTURE_MAC
+    assert result["unique_id"] == NEW_PLANT_ID
     mock_client.register_sensor.assert_awaited_once_with(
         TEAM_ID, MOISTURE_MAC, "Basil", location="Kitchen"
     )
 
     (subentry,) = mock_config_entry.subentries.values()
     assert subentry.subentry_type == SUBENTRY_TYPE_PLANT
-    assert subentry.unique_id == MOISTURE_MAC
+    assert subentry.unique_id == NEW_PLANT_ID
 
 
 async def test_subentry_user_renamed_device(
@@ -574,7 +578,7 @@ async def test_subentry_already_added_device_excluded(
     )
     await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["unique_id"] == OTHER_MOISTURE_MAC
+    assert result["unique_id"] == NEW_PLANT_ID
     assert len(mock_config_entry.subentries) == 2
 
 
@@ -789,7 +793,7 @@ async def test_subentry_existing_plant(
         status=SENSOR_STATUS_IN_TEAM, plant_id="plant-1", plant_name="Monstera"
     )
 
-    device, result = await _pick_sensor(
+    _, result = await _pick_sensor(
         hass, mock_config_entry, device_registry, entity_registry
     )
     assert result["type"] is FlowResultType.FORM
@@ -801,7 +805,6 @@ async def test_subentry_existing_plant(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Monstera"
     assert result["data"] == {
-        CONF_DEVICE_ID: device.id,
         CONF_MAC: MOISTURE_MAC,
         CONF_PLANT_ID: "plant-1",
     }
@@ -967,7 +970,7 @@ async def test_subentry_added_while_naming_plant(
     assert result["step_id"] == "plant"
 
     # Another "Add plant" dialog finishes first with the same sensor.
-    _add_plant_subentry(hass, mock_config_entry, device, MOISTURE_MAC)
+    _add_plant_subentry(hass, mock_config_entry, device, MOISTURE_MAC, NEW_PLANT_ID)
     await hass.async_block_till_done()
 
     result = await hass.config_entries.subentries.async_configure(

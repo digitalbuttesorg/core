@@ -198,7 +198,6 @@ class PlantRangerOptionsFlowHandler(OptionsFlow):
 class PlantSubentryFlowHandler(ConfigSubentryFlow):
     """Handle adding a BTHome plant sensor as a subentry."""
 
-    _device_id: str
     _mac: str
     _name: str
     _plant_id: str
@@ -211,7 +210,7 @@ class PlantSubentryFlowHandler(ConfigSubentryFlow):
         if entry.state is not ConfigEntryState.LOADED:
             return self.async_abort(reason="entry_not_loaded")
 
-        added_macs = {subentry.unique_id for subentry in entry.subentries.values()}
+        added_macs = {subentry.data[CONF_MAC] for subentry in entry.subentries.values()}
         # DeviceSelector can't exclude devices, so offer only the ones not yet added.
         devices = {
             device.id: (device.name_by_user or device.name or mac, mac)
@@ -236,7 +235,6 @@ class PlantSubentryFlowHandler(ConfigSubentryFlow):
             except (PlantRangerError, OAuth2TokenRequestError, ClientError) as err:
                 errors["base"] = _error_key(err)
             else:
-                self._device_id = user_input[CONF_DEVICE_ID]
                 self._mac = mac
                 if sensor.status == SENSOR_STATUS_UNREGISTERED:
                     self._name = name
@@ -336,9 +334,8 @@ class PlantSubentryFlowHandler(ConfigSubentryFlow):
         return self.async_create_entry(
             title=name,
             data={
-                CONF_DEVICE_ID: self._device_id,
                 CONF_MAC: self._mac,
                 CONF_PLANT_ID: plant_id,
             },
-            unique_id=self._mac,
+            unique_id=plant_id,
         )

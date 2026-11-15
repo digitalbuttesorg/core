@@ -7,6 +7,7 @@ from plantranger import (
     SENSOR_STATUS_UNREGISTERED,
     PlantSummary,
     SensorStatus,
+    SubmitResult,
     Team,
     TeamListItem,
 )
@@ -92,4 +93,5 @@ def mock_client(team: Team) -> Generator[AsyncMock]:
         client.register_sensor.side_effect = lambda team_id, mac, plant_name, **kwargs: (
             PlantSummary(id=NEW_PLANT_ID, name=plant_name, mac_address=mac)
         )
+        client.submit_samples.return_value = SubmitResult()
         yield client
