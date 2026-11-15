@@ -33,14 +33,43 @@
   "config_subentries": {
     "plant": {
       "abort": {
+        "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
         "device_unavailable": "This plant sensor is no longer available.",
-        "no_devices": "No plant sensors were found. Plant Ranger supports plant sensors that use the BTHome standard. Add yours to Home Assistant first, then try again."
+        "entry_not_loaded": "Plant Ranger is not connected right now. Check the status of the integration, then try again.",
+        "forbidden": "Plant Ranger did not allow this. The sensor may belong to another team, or your account may not be allowed to add sensors.",
+        "no_devices": "No plant sensors were found. Plant Ranger supports plant sensors that use the BTHome standard. Add yours to Home Assistant first, then try again.",
+        "not_a_sensor": "Plant Ranger knows this device as something other than a plant sensor, such as a bridge.",
+        "reauth_required": "Your Plant Ranger sign-in is no longer valid. Re-authenticate the Plant Ranger integration, then try again.",
+        "sensor_in_other_team": "This plant sensor belongs to another Plant Ranger team.",
+        "unknown": "[%key:common::config_flow::error::unknown%]"
       },
       "entry_type": "Plant",
+      "error": {
+        "account_action_required": "Your Plant Ranger account needs attention before a plant can be added. Sign in to the Plant Ranger website to fix it, then try again.",
+        "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
+        "name_required": "Enter a name for the plant.",
+        "unknown": "[%key:common::config_flow::error::unknown%]"
+      },
       "initiate_flow": {
         "user": "Add plant"
       },
       "step": {
+        "confirm_existing": {
+          "description": "This sensor already reports to {plant_name} in Plant Ranger. Submit to link it to that plant.",
+          "title": "[%key:component::plant_ranger::config_subentries::plant::initiate_flow::user%]"
+        },
+        "plant": {
+          "data": {
+            "location": "Location",
+            "name": "Plant name"
+          },
+          "data_description": {
+            "location": "Where the plant is, for example the living room.",
+            "name": "The name of the plant that Plant Ranger creates for this sensor."
+          },
+          "description": "Plant Ranger will create a plant for this sensor.",
+          "title": "[%key:component::plant_ranger::config_subentries::plant::initiate_flow::user%]"
+        },
         "user": {
           "data": {
             "device_id": "Plant sensor"

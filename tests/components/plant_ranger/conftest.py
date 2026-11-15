@@ -3,7 +3,13 @@
 from collections.abc import Generator
 from unittest.mock import AsyncMock, patch
 
-from plantranger import Team, TeamListItem
+from plantranger import (
+    SENSOR_STATUS_UNREGISTERED,
+    PlantSummary,
+    SensorStatus,
+    Team,
+    TeamListItem,
+)
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, load_json_object_fixture
 
@@ -14,6 +20,7 @@ from homeassistant.setup import async_setup_component
 TEAM_ID = "team-1"
 OTHER_TEAM_ID = "team-2"
 OWNER_ID = "account-1"
+NEW_PLANT_ID = "plant-new"
 
 
 @pytest.fixture(autouse=True)
@@ -81,4 +88,8 @@ def mock_client(team: Team) -> Generator[AsyncMock]:
             TeamListItem(id=TEAM_ID, name="Home", owner_id=OWNER_ID, role="owner")
         ]
         client.get_team.return_value = team
+        client.get_sensor.return_value = SensorStatus(status=SENSOR_STATUS_UNREGISTERED)
+        client.register_sensor.side_effect = lambda team_id, mac, plant_name, **kwargs: (
+            PlantSummary(id=NEW_PLANT_ID, name=plant_name, mac_address=mac)
+        )
         yield client

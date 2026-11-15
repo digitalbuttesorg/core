@@ -8,6 +8,7 @@ BTHOME_DOMAIN: Final = "bthome"
 
 CONF_TRACKED_ENTITIES: Final = "tracked_entities"
 CONF_ENABLE_DEMO: Final = "enable_demo"
+CONF_PLANT_ID: Final = "plant_id"
 
 SUBENTRY_TYPE_PLANT: Final = "plant"
 
