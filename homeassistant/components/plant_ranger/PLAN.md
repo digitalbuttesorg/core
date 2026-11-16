@@ -127,6 +127,10 @@ Still to do: commit and deploy those changes, and run the migration in prod.
   rather than listening for state changes, because a steady value fires no change event.
   A reading goes out only when Bluetooth heard the sensor since the last one sent, so a
   dead sensor stops sending and Plant Ranger marks its plant offline.
+- The demo toggle registers a plant in Plant Ranger under a locally administered MAC
+  derived from the team ID, and the forwarder sends it random readings. A newly created
+  demo plant shows random readings of its own until the next poll. Turning the toggle
+  off stops the readings and keeps the plant.
 
 ## Verification
 

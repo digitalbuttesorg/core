@@ -25,6 +25,4 @@ MAX_SAMPLES: Final = 100
 
 MANUFACTURER: Final = "Plant Ranger"
 
-DEMO_PLANT_ID: Final = "demo-plant"
 DEMO_PLANT_NAME: Final = "Demo Monstera"
-DEMO_MAC_ADDRESS: Final = "AA:BB:CC:DD:EE:FF"

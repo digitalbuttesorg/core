@@ -134,7 +134,7 @@
           "enable_demo": "Add a demo plant"
         },
         "data_description": {
-          "enable_demo": "Creates a fake plant with changing readings so the integration can be tried without hardware."
+          "enable_demo": "Creates a fake plant in your Plant Ranger account with changing readings so the integration can be tried without hardware. The plant counts toward your plan's plant limit. Turning this off keeps the plant, which you can delete on the Plant Ranger website."
         }
       }
     }

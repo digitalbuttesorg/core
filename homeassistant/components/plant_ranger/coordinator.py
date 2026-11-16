@@ -1,7 +1,7 @@
 """Coordinator for the Plant Ranger integration."""
 
+from dataclasses import replace
 import logging
-import random
 from typing import override
 
 from plantranger import (
@@ -9,6 +9,7 @@ from plantranger import (
     PlantRangerAuthError,
     PlantRangerClient,
     PlantRangerError,
+    PlantRangerForbiddenError,
     PlantSummary,
 )
 
@@ -17,16 +18,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.util import dt as dt_util
 
-from .const import (
-    CONF_ENABLE_DEMO,
-    DEMO_MAC_ADDRESS,
-    DEMO_PLANT_ID,
-    DEMO_PLANT_NAME,
-    DOMAIN,
-    SCAN_INTERVAL,
-)
+from .const import CONF_ENABLE_DEMO, DEMO_PLANT_NAME, DOMAIN, SCAN_INTERVAL
+from .helpers import get_demo_mac, get_demo_readings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,10 +73,33 @@ class PlantRangerCoordinator(DataUpdateCoordinator[dict[str, PlantSummary]]):
         }
 
         if self.config_entry.options.get(CONF_ENABLE_DEMO):
-            plants[DEMO_PLANT_ID] = _demo_plant()
+            demo_mac = get_demo_mac(self.config_entry)
+            if not any(plant.mac_address == demo_mac for plant in plants.values()):
+                if plant := await self._async_create_demo_plant(demo_mac):
+                    plants[plant.id] = plant
 
         self._async_remove_stale_devices(set(plants) | set(self.bridges))
         return plants
+
+    async def _async_create_demo_plant(self, mac: str) -> PlantSummary | None:
+        """Build a fake plant so the integration can be exercised without hardware."""
+        try:
+            plant = await self.client.register_sensor(
+                self.config_entry.unique_id, mac, DEMO_PLANT_NAME
+            )
+        except PlantRangerForbiddenError as err:
+            _LOGGER.warning("Could not create the demo plant: %s", err)
+        except PlantRangerAuthError as err:
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN, translation_key="auth_failed"
+            ) from err
+        except PlantRangerError as err:
+            _LOGGER.warning("Could not create the demo plant: %s", err)
+        else:
+            readings = get_demo_readings()
+            signal_strength = readings.pop("rssi")
+            return replace(plant, signal_strength=signal_strength, **readings)
+        return None
 
     def _async_remove_stale_devices(self, current: set[str]) -> None:
         """Drop devices for plants and bridges the account no longer has."""
@@ -94,27 +111,3 @@ class PlantRangerCoordinator(DataUpdateCoordinator[dict[str, PlantSummary]]):
                 ):
                     device_registry.async_remove_device(device.id)
         self._known_devices = current
-
-
-def _demo_plant() -> PlantSummary:
-    """Build a synthetic plant so the integration can be exercised without hardware."""
-
-    def jitter(base: float, variance: float, low: float, high: float) -> float:
-        value = base + random.uniform(-variance / 2, variance / 2)
-        return round(min(max(value, low), high), 1)
-
-    return PlantSummary(
-        id=DEMO_PLANT_ID,
-        name=DEMO_PLANT_NAME,
-        species="Monstera deliciosa",
-        mac_address=DEMO_MAC_ADDRESS,
-        status="ok",
-        last_checkup=dt_util.utcnow(),
-        battery=jitter(85.0, 4.0, 0, 100),
-        conductivity=jitter(900.0, 100.0, 0, 5000),
-        humidity=jitter(65.0, 10.0, 0, 100),
-        light=jitter(500.0, 200.0, 0, 100000),
-        moisture=jitter(45.0, 5.0, 0, 100),
-        signal_strength=jitter(-62.0, 6.0, -120, 0),
-        temperature=jitter(22.0, 3.0, -50, 60),
-    )

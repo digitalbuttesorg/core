@@ -14,7 +14,7 @@ from plantranger import (
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, load_json_object_fixture
 
-from homeassistant.components.plant_ranger.const import DOMAIN
+from homeassistant.components.plant_ranger.const import CONF_ENABLE_DEMO, DOMAIN
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 
@@ -22,6 +22,7 @@ TEAM_ID = "team-1"
 OTHER_TEAM_ID = "team-2"
 OWNER_ID = "account-1"
 NEW_PLANT_ID = "plant-new"
+DEMO_MAC = "02:7E:2A:2D:5F:9A"
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +55,18 @@ def mock_config_entry(expires_at: int) -> MockConfigEntry:
             },
         },
     )
+
+
+@pytest.fixture
+def mock_demo_config_entry(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> MockConfigEntry:
+    """Return a Plant Ranger config entry with the demo toggle on."""
+    mock_config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        mock_config_entry, options={CONF_ENABLE_DEMO: True}
+    )
+    return mock_config_entry
 
 
 @pytest.fixture

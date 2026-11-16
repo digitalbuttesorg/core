@@ -1,7 +1,7 @@
 """Test forwarding BTHome sensor readings to Plant Ranger."""
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import ClientError
 from freezegun.api import FrozenDateTimeFactory
@@ -51,7 +51,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from . import setup_integration
-from .conftest import TEAM_ID
+from .conftest import DEMO_MAC, TEAM_ID
 
 MAC = "A4:C1:38:00:00:01"
 MOISTURE_ENTITY_ID = "sensor.basil_moisture"
@@ -517,3 +517,96 @@ async def test_send_error(
     # Not heard again
     await _tick(hass, freezer)
     assert mock_client.submit_samples.await_count == 3
+
+
+async def test_demo_sample(
+    hass: HomeAssistant,
+    mock_demo_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test the demo toggle sends a reading for the demo plant."""
+    await setup_integration(hass, mock_demo_config_entry)
+
+    with patch(
+        "homeassistant.components.plant_ranger.helpers.random.uniform",
+        return_value=0,
+    ):
+        await _tick(hass, freezer)
+
+    mock_client.submit_samples.assert_awaited_once_with(
+        TEAM_ID,
+        [
+            Sample(
+                mac=DEMO_MAC,
+                time=dt_util.utcnow(),
+                battery=85.0,
+                conductivity=900.0,
+                humidity=65.0,
+                light=500.0,
+                moisture=45.0,
+                rssi=-62.0,
+                temperature=22.0,
+            )
+        ],
+    )
+
+
+@pytest.mark.usefixtures("enable_bluetooth", "moisture_sensor")
+async def test_demo_sample_with_sensor(
+    hass: HomeAssistant,
+    mock_demo_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a sensor's rejection is logged and stops it while the demo plant goes on."""
+    await setup_integration(hass, mock_demo_config_entry)
+    mock_client.submit_samples.return_value = SubmitResult(
+        rejected=[
+            RejectedSample(mac=MAC, reason=REJECT_REASON_NOT_IN_TEAM),
+            RejectedSample(mac=DEMO_MAC, reason=REJECT_REASON_NOT_IN_TEAM),
+        ]
+    )
+
+    heard = MONOTONIC_TIME()
+    for offset in (0, 1):
+        _advertise(hass, heard + offset)
+        await _tick(hass, freezer)
+
+    assert [
+        [sample.mac for sample in call.args[1]]
+        for call in mock_client.submit_samples.await_args_list
+    ] == [[MAC, DEMO_MAC], [DEMO_MAC]]
+    assert caplog.text.count("Plant Ranger no longer has a plant") == 1
+    assert "Plant Ranger no longer has a plant for Basil" in caplog.text
+
+
+async def test_demo_plant_missing(
+    hass: HomeAssistant,
+    mock_demo_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test no demo reading is sent while the demo plant could not be created."""
+    mock_client.register_sensor.side_effect = PlantRangerError
+    await setup_integration(hass, mock_demo_config_entry)
+
+    await _tick(hass, freezer)
+
+    mock_client.submit_samples.assert_not_awaited()
+
+
+async def test_demo_disabled(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test nothing is created or sent for the demo plant while the toggle is off."""
+    await setup_integration(hass, mock_config_entry)
+
+    await _tick(hass, freezer)
+
+    mock_client.register_sensor.assert_not_awaited()
+    mock_client.submit_samples.assert_not_awaited()

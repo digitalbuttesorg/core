@@ -44,7 +44,7 @@ additional team.
 
 {% configuration_basic %}
 Add a demo plant:
-  description: Creates a fake plant whose readings change every update, so you can build automations before real sensors report.
+  description: Creates a fake plant in your Plant Ranger account whose readings change every update, so you can build automations before real sensors report. The plant counts toward your plan's plant limit. Turning this off keeps the plant, which you can delete on the Plant Ranger website.
 {% endconfiguration_basic %}
 
 ## Supported functionality

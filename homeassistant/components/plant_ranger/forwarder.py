@@ -39,8 +39,9 @@ from homeassistant.util.unit_conversion import (
     TemperatureConverter,
 )
 
-from .const import BTHOME_DOMAIN, FORWARD_INTERVAL, MAX_SAMPLES
+from .const import BTHOME_DOMAIN, CONF_ENABLE_DEMO, FORWARD_INTERVAL, MAX_SAMPLES
 from .coordinator import PlantRangerConfigEntry
+from .helpers import get_demo_mac, get_demo_readings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -137,7 +138,7 @@ class PlantRangerForwarder:
         return readings
 
     async def _async_send(self, _: datetime) -> None:
-        """Send a reading for each sensor heard since its last one."""
+        """Send a reading for each sensor heard since its last one, and a demo one."""
         now = dt_util.utcnow()
         monotonic_now = bluetooth.MONOTONIC_TIME()
         heard: dict[str, float] = {}
@@ -163,6 +164,15 @@ class PlantRangerForwarder:
                 )
             )
 
+        demo_mac: str | None = None
+        if self.config_entry.options.get(CONF_ENABLE_DEMO):
+            demo_mac = get_demo_mac(self.config_entry)
+            if any(
+                plant.mac_address == demo_mac
+                for plant in self.config_entry.runtime_data.data.values()
+            ):
+                samples.append(Sample(mac=demo_mac, time=now, **get_demo_readings()))
+
         for batch in batched(samples, MAX_SAMPLES, strict=False):
             try:
                 result = await self.client.submit_samples(
@@ -182,10 +192,12 @@ class PlantRangerForwarder:
                 self._unavailable_logged = False
 
             for sample in batch:
-                self._last_heard[sample.mac] = heard[sample.mac]
+                if sample.mac in heard:
+                    self._last_heard[sample.mac] = heard[sample.mac]
 
+            # Log each sensor's rejection once (the demo plant's are ignored)
             for rejected in result.rejected:
-                if rejected.mac in self._rejected:
+                if rejected.mac in self._rejected or rejected.mac == demo_mac:
                     continue
                 self._rejected[rejected.mac] = rejected.reason
                 if rejected.reason == REJECT_REASON_NOT_IN_TEAM:
