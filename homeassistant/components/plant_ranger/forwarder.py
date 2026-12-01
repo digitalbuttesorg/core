@@ -123,56 +123,6 @@ class PlantRangerForwarder:
         return async_track_time_interval(self.hass, self._async_tick, FORWARD_INTERVAL)
 
     @callback
-    def _async_last_service_info(
-        self, mac: str
-    ) -> bluetooth.BluetoothServiceInfoBleak | None:
-        """Return the last advertisement heard from a sensor."""
-        if bluetooth.DOMAIN not in self.hass.config.components:
-            return None
-        return bluetooth.async_last_service_info(self.hass, mac, connectable=False)
-
-    @callback
-    def _async_readings(self, mac: str) -> dict[str, float]:
-        """Return a sensor's current values, keyed by sample field."""
-        readings: dict[str, float] = {}
-        if (
-            entry := self.hass.config_entries.async_entry_for_domain_unique_id(
-                BTHOME_DOMAIN, mac
-            )
-        ) is None or (
-            device := dr.async_get(self.hass).async_get_device_by_connection(
-                (dr.CONNECTION_BLUETOOTH, mac), entry.entry_id
-            )
-        ) is None:
-            return readings
-        for entity in er.async_entries_for_device(er.async_get(self.hass), device.id):
-            if (
-                entity.domain != Platform.SENSOR
-                or (
-                    field := SAMPLE_FIELDS.get(
-                        entity.device_class or entity.original_device_class
-                    )
-                )
-                is None
-            ):
-                continue
-            state = self.hass.states.get(entity.entity_id)
-            if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
-                continue
-            try:
-                value = float(state.state)
-            except ValueError:
-                continue
-            if field in SAMPLE_UNITS:
-                converter, unit = SAMPLE_UNITS[field]
-                state_unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
-                if state_unit not in converter.VALID_UNITS:
-                    continue
-                value = converter.convert(value, state_unit, unit)
-            readings[field] = value
-        return readings
-
-    @callback
     def _async_tick(self, _: datetime) -> None:
         """Queue new readings, then send them unless a send is still running."""
         names, demo_mac = self._async_queue()
@@ -224,6 +174,56 @@ class PlantRangerForwarder:
                 )
 
         return names, demo_mac
+
+    @callback
+    def _async_last_service_info(
+        self, mac: str
+    ) -> bluetooth.BluetoothServiceInfoBleak | None:
+        """Return the last advertisement heard from a sensor."""
+        if bluetooth.DOMAIN not in self.hass.config.components:
+            return None
+        return bluetooth.async_last_service_info(self.hass, mac, connectable=False)
+
+    @callback
+    def _async_readings(self, mac: str) -> dict[str, float]:
+        """Return a sensor's current values, keyed by sample field."""
+        readings: dict[str, float] = {}
+        if (
+            entry := self.hass.config_entries.async_entry_for_domain_unique_id(
+                BTHOME_DOMAIN, mac
+            )
+        ) is None or (
+            device := dr.async_get(self.hass).async_get_device_by_connection(
+                (dr.CONNECTION_BLUETOOTH, mac), entry.entry_id
+            )
+        ) is None:
+            return readings
+        for entity in er.async_entries_for_device(er.async_get(self.hass), device.id):
+            if (
+                entity.domain != Platform.SENSOR
+                or (
+                    field := SAMPLE_FIELDS.get(
+                        entity.device_class or entity.original_device_class
+                    )
+                )
+                is None
+            ):
+                continue
+            state = self.hass.states.get(entity.entity_id)
+            if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                continue
+            try:
+                value = float(state.state)
+            except ValueError:
+                continue
+            if field in SAMPLE_UNITS:
+                converter, unit = SAMPLE_UNITS[field]
+                state_unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+                if state_unit not in converter.VALID_UNITS:
+                    continue
+                value = converter.convert(value, state_unit, unit)
+            readings[field] = value
+        return readings
 
     async def _async_send(self, names: dict[str, str], demo_mac: str | None) -> None:
         """Send queued samples, then save the ones still unsent."""
