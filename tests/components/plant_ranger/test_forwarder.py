@@ -1,6 +1,8 @@
 """Test forwarding BTHome sensor readings to Plant Ranger."""
 
+import asyncio
 from datetime import timedelta
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import ClientError
@@ -8,9 +10,11 @@ from freezegun.api import FrozenDateTimeFactory
 from plantranger import (
     REJECT_REASON_INVALID_SAMPLE,
     REJECT_REASON_NOT_IN_TEAM,
+    PlantRangerAccountActionError,
     PlantRangerAuthError,
     PlantRangerConnectionError,
     PlantRangerError,
+    PlantRangerForbiddenError,
     RejectedSample,
     Sample,
     SubmitResult,
@@ -105,6 +109,22 @@ def _advertise(hass: HomeAssistant, time: float, *, mac: str = MAC) -> None:
         time,
         SOURCE_LOCAL,
     )
+
+
+def _pending_key(entry: MockConfigEntry) -> str:
+    """Return the storage key of an entry's unsent samples."""
+    return f"{DOMAIN}.{entry.entry_id}.pending_samples"
+
+
+def _store_pending(
+    hass_storage: dict[str, Any], entry: MockConfigEntry, samples: list[Sample]
+) -> None:
+    """Store unsent samples for an entry, as if left by a previous run."""
+    hass_storage[_pending_key(entry)] = {
+        "version": 1,
+        "key": _pending_key(entry),
+        "data": {"samples": [sample.as_dict() for sample in samples]},
+    }
 
 
 async def _tick(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
@@ -461,18 +481,23 @@ async def test_auth_error_starts_reauth(
     mock_config_entry: MockConfigEntry,
     mock_client: AsyncMock,
     freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
     side_effect: Exception | type[Exception],
 ) -> None:
-    """Test a rejected token starts reauth."""
+    """Test a rejected token starts reauth while its readings are held and resent."""
     await setup_integration(hass, mock_config_entry)
     mock_client.submit_samples.side_effect = side_effect
 
-    _advertise(hass, MONOTONIC_TIME())
-    await _tick(hass, freezer)
+    heard = MONOTONIC_TIME()
+    for offset in (0, 1):
+        _advertise(hass, heard + offset)
+        await _tick(hass, freezer)
 
     flows = hass.config_entries.flow.async_progress()
     assert len(flows) == 1
     assert flows[0]["context"]["source"] == SOURCE_REAUTH
+    assert mock_client.submit_samples.await_count == 2
+    assert len(hass_storage[_pending_key(mock_config_entry)]["data"]["samples"]) == 2
 
 
 @pytest.mark.usefixtures("enable_bluetooth", "moisture_sensor")
@@ -480,7 +505,8 @@ async def test_auth_error_starts_reauth(
     "side_effect",
     [
         pytest.param(PlantRangerConnectionError, id="connection_error"),
-        pytest.param(PlantRangerError, id="other_error"),
+        pytest.param(PlantRangerForbiddenError, id="forbidden"),
+        pytest.param(PlantRangerAccountActionError, id="account_action"),
         pytest.param(ClientError, id="token_connection"),
         pytest.param(
             OAuth2TokenRequestError(request_info=Mock(), domain=DOMAIN),
@@ -496,7 +522,7 @@ async def test_send_error(
     caplog: pytest.LogCaptureFixture,
     side_effect: Exception | type[Exception],
 ) -> None:
-    """Test a failed request is logged once and its reading is sent again."""
+    """Test a failed request is logged once and its reading is sent again unchanged."""
     await setup_integration(hass, mock_config_entry)
     mock_client.submit_samples.side_effect = side_effect
 
@@ -508,15 +534,355 @@ async def test_send_error(
     assert mock_client.submit_samples.await_count == 2
     assert len(hass.config_entries.flow.async_progress()) == 0
 
+    # Backing off
+    await _tick(hass, freezer)
+    assert mock_client.submit_samples.await_count == 2
+
     mock_client.submit_samples.side_effect = None
     await _tick(hass, freezer)
 
     assert "Resumed sending readings to Plant Ranger" in caplog.text
     assert mock_client.submit_samples.await_count == 3
+    calls = mock_client.submit_samples.await_args_list
+    assert calls[0] == calls[1] == calls[2]
 
     # Not heard again
     await _tick(hass, freezer)
     assert mock_client.submit_samples.await_count == 3
+
+
+@pytest.mark.usefixtures("enable_bluetooth", "moisture_sensor")
+async def test_send_backoff(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test the wait between sends doubles up to 10 minutes and resets on success."""
+    await setup_integration(hass, mock_config_entry)
+    mock_client.submit_samples.side_effect = PlantRangerConnectionError
+
+    _advertise(hass, MONOTONIC_TIME())
+    sent_on: list[int] = []
+    for minute in range(1, 37):
+        await _tick(hass, freezer)
+        if mock_client.submit_samples.await_count > len(sent_on):
+            sent_on.append(minute)
+    assert sent_on == [1, 2, 4, 8, 16, 26, 36]
+
+    mock_client.submit_samples.side_effect = None
+    for _ in range(10):
+        await _tick(hass, freezer)
+    assert mock_client.submit_samples.await_count == 8
+
+    mock_client.submit_samples.side_effect = PlantRangerConnectionError
+    _advertise(hass, MONOTONIC_TIME())
+    await _tick(hass, freezer)
+    await _tick(hass, freezer)
+    assert mock_client.submit_samples.await_count == 10
+
+
+@pytest.mark.usefixtures("enable_bluetooth", "moisture_sensor")
+async def test_send_still_running(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test no send starts while one runs, and the running one sends newer readings."""
+    await setup_integration(hass, mock_config_entry)
+    release = asyncio.Event()
+
+    async def _submit(*_: Any) -> SubmitResult:
+        await release.wait()
+        return SubmitResult()
+
+    mock_client.submit_samples.side_effect = _submit
+
+    heard = MONOTONIC_TIME()
+    for offset in (0, 1):
+        _advertise(hass, heard + offset)
+        freezer.tick(FORWARD_INTERVAL)
+        async_fire_time_changed(hass)
+    assert mock_client.submit_samples.await_count == 1
+
+    release.set()
+    await hass.async_block_till_done()
+    assert mock_client.submit_samples.await_count == 2
+    assert _pending_key(mock_config_entry) not in hass_storage
+
+
+@pytest.mark.usefixtures("enable_bluetooth", "moisture_sensor")
+async def test_refused_request(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a request the API refuses is logged once and its readings are dropped."""
+    await setup_integration(hass, mock_config_entry)
+    mock_client.submit_samples.side_effect = PlantRangerError("HTTP 400")
+    message = "Plant Ranger refused readings, which were dropped: HTTP 400"
+
+    heard = MONOTONIC_TIME()
+    for offset in (0, 1):
+        _advertise(hass, heard + offset)
+        await _tick(hass, freezer)
+
+    assert caplog.text.count(message) == 1
+    assert mock_client.submit_samples.await_count == 2
+
+    mock_client.submit_samples.side_effect = None
+    await _tick(hass, freezer)
+    assert mock_client.submit_samples.await_count == 2
+
+    # Refused again after a success
+    _advertise(hass, heard + 2)
+    await _tick(hass, freezer)
+    mock_client.submit_samples.side_effect = PlantRangerError("HTTP 400")
+    _advertise(hass, heard + 3)
+    await _tick(hass, freezer)
+    assert caplog.text.count(message) == 2
+
+
+@pytest.mark.usefixtures("moisture_sensor")
+async def test_pending_loaded(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test stored readings are sent oldest first, 1,000 per minute at most."""
+    samples = [
+        Sample(
+            mac=MAC,
+            time=dt_util.utcnow() - timedelta(minutes=1050 - index),
+            moisture=41.5,
+        )
+        for index in range(1050)
+    ]
+    _store_pending(hass_storage, mock_config_entry, samples)
+    await setup_integration(hass, mock_config_entry)
+
+    await _tick(hass, freezer)
+
+    calls = mock_client.submit_samples.await_args_list
+    assert [call.args[1] for call in calls] == [
+        samples[index : index + 100] for index in range(0, 1000, 100)
+    ]
+
+    await _tick(hass, freezer)
+
+    assert mock_client.submit_samples.await_args.args[1] == samples[1000:]
+    assert hass_storage[_pending_key(mock_config_entry)]["data"] == {"samples": []}
+
+
+@pytest.mark.usefixtures("moisture_sensor")
+async def test_pending_stops_at_failure(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test a failed request keeps it and the readings after it."""
+    samples = [
+        Sample(mac=MAC, time=dt_util.utcnow() - timedelta(minutes=300 - index))
+        for index in range(300)
+    ]
+    _store_pending(hass_storage, mock_config_entry, samples)
+    await setup_integration(hass, mock_config_entry)
+    mock_client.submit_samples.side_effect = [
+        SubmitResult(),
+        PlantRangerConnectionError,
+    ]
+
+    await _tick(hass, freezer)
+
+    assert mock_client.submit_samples.await_count == 2
+    assert hass_storage[_pending_key(mock_config_entry)]["data"] == {
+        "samples": [sample.as_dict() for sample in samples[100:]]
+    }
+
+
+@pytest.mark.usefixtures("moisture_sensor")
+async def test_pending_after_refused(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test a refused request is dropped and the readings after it are still sent."""
+    _store_pending(
+        hass_storage,
+        mock_config_entry,
+        [
+            Sample(mac=MAC, time=dt_util.utcnow() - timedelta(minutes=300 - index))
+            for index in range(300)
+        ],
+    )
+    await setup_integration(hass, mock_config_entry)
+    mock_client.submit_samples.side_effect = [
+        PlantRangerError,
+        SubmitResult(),
+        SubmitResult(),
+    ]
+
+    await _tick(hass, freezer)
+
+    assert mock_client.submit_samples.await_count == 3
+    assert hass_storage[_pending_key(mock_config_entry)]["data"] == {"samples": []}
+
+
+@pytest.mark.usefixtures("moisture_sensor")
+async def test_pending_retention(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test readings older than 24 hours are dropped."""
+    expired = Sample(mac=MAC, time=dt_util.utcnow() - timedelta(hours=24))
+    kept = Sample(mac=MAC, time=dt_util.utcnow() - timedelta(hours=23))
+    _store_pending(hass_storage, mock_config_entry, [expired, kept])
+    await setup_integration(hass, mock_config_entry)
+
+    await _tick(hass, freezer)
+
+    mock_client.submit_samples.assert_awaited_once_with(TEAM_ID, [kept])
+
+
+@pytest.mark.usefixtures("moisture_sensor")
+async def test_pending_not_in_team(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test a sensor's stored readings are dropped once its plant is gone."""
+    _store_pending(
+        hass_storage,
+        mock_config_entry,
+        [
+            Sample(mac=MAC, time=dt_util.utcnow() - timedelta(minutes=101 - index))
+            for index in range(101)
+        ],
+    )
+    await setup_integration(hass, mock_config_entry)
+    mock_client.submit_samples.return_value = SubmitResult(
+        rejected=[RejectedSample(mac=MAC, reason=REJECT_REASON_NOT_IN_TEAM)]
+    )
+
+    await _tick(hass, freezer)
+
+    assert mock_client.submit_samples.await_count == 1
+    assert hass_storage[_pending_key(mock_config_entry)]["data"] == {"samples": []}
+
+
+@pytest.mark.usefixtures("enable_bluetooth", "moisture_sensor")
+async def test_pending_saved_on_change(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test unsent readings are saved only when they change."""
+    await setup_integration(hass, mock_config_entry)
+    mock_client.submit_samples.side_effect = PlantRangerConnectionError
+
+    heard = MONOTONIC_TIME()
+    _advertise(hass, heard)
+    await _tick(hass, freezer)
+    del hass_storage[_pending_key(mock_config_entry)]
+
+    await _tick(hass, freezer)
+    assert _pending_key(mock_config_entry) not in hass_storage
+
+    _advertise(hass, heard + 1)
+    await _tick(hass, freezer)
+    assert len(hass_storage[_pending_key(mock_config_entry)]["data"]["samples"]) == 2
+
+
+@pytest.mark.usefixtures("moisture_sensor")
+async def test_pending_unlinked(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test stored readings are dropped for unlinked sensors and a disabled demo."""
+    linked = Sample(mac=MAC, time=dt_util.utcnow())
+    _store_pending(
+        hass_storage,
+        mock_config_entry,
+        [
+            linked,
+            Sample(mac="A4:C1:38:00:00:02", time=dt_util.utcnow()),
+            Sample(mac=DEMO_MAC, time=dt_util.utcnow()),
+        ],
+    )
+    await setup_integration(hass, mock_config_entry)
+
+    await _tick(hass, freezer)
+
+    mock_client.submit_samples.assert_awaited_once_with(TEAM_ID, [linked])
+
+
+@pytest.mark.usefixtures("enable_bluetooth", "moisture_sensor")
+async def test_reload_waits_for_send(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test reloading waits for a running send, so its unsent reading is kept."""
+    await setup_integration(hass, mock_config_entry)
+    release = asyncio.Event()
+
+    async def _submit(*_: Any) -> SubmitResult:
+        await release.wait()
+        raise PlantRangerConnectionError
+
+    mock_client.submit_samples.side_effect = _submit
+
+    _advertise(hass, MONOTONIC_TIME())
+    freezer.tick(FORWARD_INTERVAL)
+    async_fire_time_changed(hass)
+
+    # Finish the send once unload is waiting for it
+    mock_config_entry.async_on_unload(release.set)
+    await hass.config_entries.async_reload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    mock_client.submit_samples.side_effect = None
+    await _tick(hass, freezer)
+
+    first, resent = mock_client.submit_samples.await_args_list
+    assert resent == first
+
+
+@pytest.mark.usefixtures("mock_client", "moisture_sensor")
+async def test_pending_removed_with_entry(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Test removing the entry removes its unsent readings."""
+    _store_pending(
+        hass_storage, mock_config_entry, [Sample(mac=MAC, time=dt_util.utcnow())]
+    )
+    await setup_integration(hass, mock_config_entry)
+
+    await hass.config_entries.async_remove(mock_config_entry.entry_id)
+
+    assert _pending_key(mock_config_entry) not in hass_storage
 
 
 async def test_demo_sample(

@@ -23,6 +23,15 @@ FORWARD_INTERVAL: Final = timedelta(seconds=60)
 # Most samples the API accepts in one request.
 MAX_SAMPLES: Final = 100
 
+# Most requests sent per forward interval.
+MAX_BATCHES: Final = 10
+
+# Longest retry backoff.
+MAX_RETRY_INTERVAL: Final = timedelta(minutes=10)
+
+# How long an unsent sample is kept.
+PENDING_RETENTION: Final = timedelta(hours=24)
+
 MANUFACTURER: Final = "Plant Ranger"
 
 DEMO_PLANT_NAME: Final = "Demo Monstera"

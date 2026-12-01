@@ -1,16 +1,19 @@
 """Forward BTHome sensor readings to Plant Ranger."""
 
+import asyncio
 from datetime import datetime, timedelta
-from itertools import batched
 import logging
 from typing import Final
 
 from aiohttp import ClientError
 from plantranger import (
     REJECT_REASON_NOT_IN_TEAM,
+    PlantRangerAccountActionError,
     PlantRangerAuthError,
     PlantRangerClient,
+    PlantRangerConnectionError,
     PlantRangerError,
+    PlantRangerForbiddenError,
     Sample,
 )
 
@@ -32,6 +35,7 @@ from homeassistant.exceptions import (
 )
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import (
     BaseUnitConverter,
@@ -39,7 +43,16 @@ from homeassistant.util.unit_conversion import (
     TemperatureConverter,
 )
 
-from .const import BTHOME_DOMAIN, CONF_ENABLE_DEMO, FORWARD_INTERVAL, MAX_SAMPLES
+from .const import (
+    BTHOME_DOMAIN,
+    CONF_ENABLE_DEMO,
+    DOMAIN,
+    FORWARD_INTERVAL,
+    MAX_BATCHES,
+    MAX_RETRY_INTERVAL,
+    MAX_SAMPLES,
+    PENDING_RETENTION,
+)
 from .coordinator import PlantRangerConfigEntry
 from .helpers import get_demo_mac, get_demo_readings
 
@@ -59,6 +72,15 @@ SAMPLE_UNITS: Final[dict[str, tuple[type[BaseUnitConverter], str]]] = {
     "temperature": (TemperatureConverter, UnitOfTemperature.CELSIUS),
 }
 
+PENDING_STORAGE_VERSION: Final = 1
+
+type PendingData = dict[str, list[dict[str, str | float]]]
+
+
+def pending_store(hass: HomeAssistant, entry_id: str) -> Store[PendingData]:
+    """Return the store of unsent samples."""
+    return Store(hass, PENDING_STORAGE_VERSION, f"{DOMAIN}.{entry_id}.pending_samples")
+
 
 class PlantRangerForwarder:
     """Send the latest reading of each linked BTHome sensor to Plant Ranger."""
@@ -73,9 +95,22 @@ class PlantRangerForwarder:
         self.hass = hass
         self.config_entry = config_entry
         self.client = client
+        self._store = pending_store(hass, config_entry.entry_id)
+        self._pending: list[Sample] = []
+        self._saved: list[Sample] = []
         self._last_heard: dict[str, float] = {}
         self._rejected: dict[str, str] = {}
         self._unavailable_logged = False
+        self._refused_logged = False
+        self._retry_ticks = 0
+        self._ticks_until_retry = 0
+        self._send_task: asyncio.Task[None] | None = None
+
+    async def async_load(self) -> None:
+        """Load the samples not sent before the last unload."""
+        if data := await self._store.async_load():
+            self._pending = [Sample.from_dict(sample) for sample in data["samples"]]
+            self._saved = list(self._pending)
 
     @callback
     def async_start(self) -> CALLBACK_TYPE:
@@ -85,7 +120,7 @@ class PlantRangerForwarder:
             if info := self._async_last_service_info(mac):
                 self._last_heard[mac] = info.time
 
-        return async_track_time_interval(self.hass, self._async_send, FORWARD_INTERVAL)
+        return async_track_time_interval(self.hass, self._async_tick, FORWARD_INTERVAL)
 
     @callback
     def _async_last_service_info(
@@ -137,15 +172,29 @@ class PlantRangerForwarder:
             readings[field] = value
         return readings
 
-    async def _async_send(self, _: datetime) -> None:
-        """Send a reading for each sensor heard since its last one, and a demo one."""
+    @callback
+    def _async_tick(self, _: datetime) -> None:
+        """Queue new readings, then send them unless a send is still running."""
+        names, demo_mac = self._async_queue()
+
+        # Leave new samples to the running send (it sends or saves them too)
+        if self._send_task is not None and not self._send_task.done():
+            return
+
+        # Send in an entry task (unload waits up to 10 seconds for it)
+        self._send_task = self.config_entry.async_create_task(
+            self.hass, self._async_send(names, demo_mac), "plant_ranger_send"
+        )
+
+    @callback
+    def _async_queue(self) -> tuple[dict[str, str], str | None]:
+        """Queue new readings, and return sensor names and the demo MAC."""
         now = dt_util.utcnow()
         monotonic_now = bluetooth.MONOTONIC_TIME()
-        heard: dict[str, float] = {}
         names: dict[str, str] = {}
-        samples: list[Sample] = []
         for subentry in self.config_entry.subentries.values():
             mac = subentry.data[CONF_MAC]
+            names[mac] = subentry.title
             if self._rejected.get(mac) == REJECT_REASON_NOT_IN_TEAM:
                 continue
             info = self._async_last_service_info(mac)
@@ -153,9 +202,8 @@ class PlantRangerForwarder:
                 continue
             if not (readings := self._async_readings(mac)):
                 continue
-            heard[mac] = info.time
-            names[mac] = subentry.title
-            samples.append(
+            self._last_heard[mac] = info.time
+            self._pending.append(
                 Sample(
                     mac=mac,
                     time=now - timedelta(seconds=monotonic_now - info.time),
@@ -171,29 +219,82 @@ class PlantRangerForwarder:
                 plant.mac_address == demo_mac
                 for plant in self.config_entry.runtime_data.data.values()
             ):
-                samples.append(Sample(mac=demo_mac, time=now, **get_demo_readings()))
+                self._pending.append(
+                    Sample(mac=demo_mac, time=now, **get_demo_readings())
+                )
 
-        for batch in batched(samples, MAX_SAMPLES, strict=False):
+        return names, demo_mac
+
+    async def _async_send(self, names: dict[str, str], demo_mac: str | None) -> None:
+        """Send queued samples, then save the ones still unsent."""
+        now = dt_util.utcnow()
+
+        # Drop samples past retention or for sensors no longer linked
+        self._pending = [
+            sample
+            for sample in self._pending
+            if sample.time >= now - PENDING_RETENTION
+            and (sample.mac in names or sample.mac == demo_mac)
+        ]
+
+        # Send unless backing off
+        if self._ticks_until_retry:
+            self._ticks_until_retry -= 1
+        if not self._ticks_until_retry:
+            await self._async_send_pending(names, demo_mac)
+
+        # Save the queue if it changed (readings can be queued while it saves)
+        while self._pending != self._saved:
+            saved = list(self._pending)
+            await self._store.async_save(
+                {"samples": [sample.as_dict() for sample in saved]}
+            )
+            self._saved = saved
+
+    async def _async_send_pending(
+        self, names: dict[str, str], demo_mac: str | None
+    ) -> None:
+        """Send pending samples oldest first until a send fails (dropping refused ones)."""
+        for _ in range(MAX_BATCHES):
+            if not (batch := self._pending[:MAX_SAMPLES]):
+                break
             try:
                 result = await self.client.submit_samples(
-                    self.config_entry.unique_id, list(batch)
+                    self.config_entry.unique_id, batch
                 )
-            except PlantRangerAuthError, OAuth2TokenRequestReauthError:
+            except PlantRangerForbiddenError as err:
+                # Retry without reauth (a 403 needs a team role change)
+                self._async_retry_later(err)
+                break
+            except (PlantRangerAuthError, OAuth2TokenRequestReauthError) as err:
+                # Start reauth for a rejected token
                 self.config_entry.async_start_reauth(self.hass)
-                return
-            except (PlantRangerError, OAuth2TokenRequestError, ClientError) as err:
-                if not self._unavailable_logged:
-                    _LOGGER.warning("Could not send readings to Plant Ranger: %s", err)
-                    self._unavailable_logged = True
-                return
+                self._async_retry_later(err)
+                break
+            except (
+                PlantRangerAccountActionError,
+                PlantRangerConnectionError,
+                OAuth2TokenRequestError,
+                ClientError,
+            ) as err:
+                self._async_retry_later(err)
+                break
+            except PlantRangerError as err:
+                # Drop the batch (resending a refused request can't succeed)
+                if not self._refused_logged:
+                    _LOGGER.warning(
+                        "Plant Ranger refused readings, which were dropped: %s", err
+                    )
+                    self._refused_logged = True
+                del self._pending[: len(batch)]
+                continue
 
+            del self._pending[: len(batch)]
+            self._retry_ticks = 0
+            self._refused_logged = False
             if self._unavailable_logged:
                 _LOGGER.info("Resumed sending readings to Plant Ranger")
                 self._unavailable_logged = False
-
-            for sample in batch:
-                if sample.mac in heard:
-                    self._last_heard[sample.mac] = heard[sample.mac]
 
             # Log each sensor's rejection once (the demo plant's are ignored)
             for rejected in result.rejected:
@@ -205,9 +306,24 @@ class PlantRangerForwarder:
                         "Plant Ranger no longer has a plant for %s. Remove it and add it again",
                         names.get(rejected.mac, rejected.mac),
                     )
+                    # Drop its other samples (sending them would be rejected too)
+                    self._pending = [
+                        sample for sample in self._pending if sample.mac != rejected.mac
+                    ]
                 else:
                     _LOGGER.warning(
                         "Plant Ranger rejected a reading from %s: %s",
                         names.get(rejected.mac, rejected.mac),
                         rejected.reason,
                     )
+
+    @callback
+    def _async_retry_later(self, err: Exception) -> None:
+        """Log a failed send once and back off before retrying."""
+        if not self._unavailable_logged:
+            _LOGGER.warning("Could not send readings to Plant Ranger: %s", err)
+            self._unavailable_logged = True
+        self._retry_ticks = min(
+            self._retry_ticks * 2 or 1, MAX_RETRY_INTERVAL // FORWARD_INTERVAL
+        )
+        self._ticks_until_retry = self._retry_ticks

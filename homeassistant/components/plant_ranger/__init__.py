@@ -23,7 +23,7 @@ from homeassistant.helpers.typing import ConfigType
 from .api import AsyncConfigEntryAuth, async_import_built_in_credential
 from .const import DOMAIN
 from .coordinator import PlantRangerConfigEntry, PlantRangerCoordinator
-from .forwarder import PlantRangerForwarder
+from .forwarder import PlantRangerForwarder, pending_store
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -60,10 +60,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: PlantRangerConfigEntry) 
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
 
+    forwarder = PlantRangerForwarder(hass, entry, coordinator.client)
+    await forwarder.async_load()
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-
-    forwarder = PlantRangerForwarder(hass, entry, coordinator.client)
 
     @callback
     def _async_start_forwarder(_: HomeAssistant) -> None:
@@ -85,3 +86,10 @@ async def async_unload_entry(
 ) -> None:
     """Unload a config entry."""
     await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
+
+
+async def async_remove_entry(
+    hass: HomeAssistant, entry: PlantRangerConfigEntry
+) -> None:
+    """Remove the samples not yet sent."""
+    await pending_store(hass, entry.entry_id).async_remove()
