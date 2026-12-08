@@ -18,10 +18,10 @@ BTHome V2 sensor in Home Assistant or through a Plant Ranger bridge.
 | Diagnostics | Done | Tokens and MACs redacted |
 | Tests | Done | 26 tests, 99% line coverage, snapshots in `tests/components/plant_ranger/snapshots` |
 | hassfest, gen_requirements_all, prek | Done | Run on 2026-09-05 |
-| Publish `plantranger` 0.1.0 to PyPI | Todo | Manifest pins `plantranger==0.1.0` |
+| Publish `plantranger` 0.2.0 to PyPI | Todo | Manifest pins `plantranger==0.2.0` |
 | Docs PR (home-assistant.io) | Draft in `DOCS.md` | `quality_scale.yaml` marks the docs rules exempt until it is merged |
 | Brands PR (home-assistant/brands) | Assets ready | `~/repos/digitalbuttesorg/brands-plant-ranger/core_integrations/plant_ranger/`; core integrations cannot ship images, the frontend loads them from brands.home-assistant.io |
-| State forwarder for tracked entities | Deferred | No ingest endpoint on the API yet |
+| Forwarding BTHome sensor readings | Done | Every 60 seconds through `submit_samples`, see design notes |
 | Local dev mode | Done | `PLANTRANGER_API_HOST` / `PLANTRANGER_WEB_HOST` env vars, read by the library |
 
 ## Quality scale
@@ -93,8 +93,7 @@ Implemented in `~/repos/plant-metrics` on 2026-09-06 (uncommitted):
   reuse ends the whole chain.
 
 The migration (`oauth_authorization_code_pkce`) is applied to the local dev database.
-Still to do: commit and deploy those changes, run the migration in prod, and add an
-ingest endpoint before the state forwarder can send anything.
+Still to do: commit and deploy those changes, and run the migration in prod.
 
 ## Design
 
@@ -123,7 +122,15 @@ ingest endpoint before the state forwarder can send anything.
   strength, last checkup, status. Binary sensors: needs water, out of range, the six
   per-metric alerts, low battery, connectivity. Measurement sensors go unavailable when
   the plant is offline; alerts and connectivity keep reporting.
-- The `EVENT_STATE_CHANGED` forwarder is unchanged and still only logs.
+- `forwarder.py` sends the latest reading of each BTHome sensor linked to a plant every
+  60 seconds, in requests of at most 100 samples. It reads entity states on a timer
+  rather than listening for state changes, because a steady value fires no change event.
+  A reading goes out only when Bluetooth heard the sensor since the last one sent, so a
+  dead sensor stops sending and Plant Ranger marks its plant offline.
+- The demo toggle registers a plant in Plant Ranger under a locally administered MAC
+  derived from the team ID, and the forwarder sends it random readings. A newly created
+  demo plant shows random readings of its own until the next poll. Turning the toggle
+  off stops the readings and keeps the plant.
 
 ## Verification
 

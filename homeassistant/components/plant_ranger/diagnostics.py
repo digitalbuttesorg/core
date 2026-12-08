@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 
 from .coordinator import PlantRangerConfigEntry
 
-TO_REDACT = {"access_token", "refresh_token", "mac_address"}
+TO_REDACT = {"access_token", "refresh_token", "mac_address", "mac"}
 
 
 async def async_get_config_entry_diagnostics(

@@ -1,34 +1,29 @@
 """Test the Plant Ranger integration setup."""
 
-import logging
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from freezegun.api import FrozenDateTimeFactory
 from plantranger import (
     OAUTH2_TOKEN,
     PlantRangerAuthError,
     PlantRangerConnectionError,
+    PlantRangerError,
+    PlantRangerForbiddenError,
+    PlantSummary,
     Team,
 )
 import pytest
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 from syrupy.assertion import SnapshotAssertion
 
-from homeassistant.components.plant_ranger.const import (
-    CONF_TRACKED_ENTITIES,
-    DOMAIN,
-    SCAN_INTERVAL,
-)
+from homeassistant.components.plant_ranger.const import DOMAIN, SCAN_INTERVAL
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import device_registry as dr
 
 from . import setup_integration
-
-from tests.common import MockConfigEntry, async_fire_time_changed
-from tests.test_util.aiohttp import AiohttpClientMocker
-
-TRACKED_ENTITY_ID = "sensor.monstera_soil"
+from .conftest import DEMO_MAC, NEW_PLANT_ID, TEAM_ID
 
 
 @pytest.mark.usefixtures("mock_client")
@@ -142,95 +137,80 @@ async def test_stale_device_removed(
     )
 
 
-@pytest.mark.usefixtures("mock_client")
-async def test_tracked_entity_updates_are_logged(
+async def test_demo_plant_registered(
     hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
+    mock_demo_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
     device_registry: dr.DeviceRegistry,
-    entity_registry: er.EntityRegistry,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test tracked sensor changes are picked up with their device's MAC."""
-    mock_config_entry.add_to_hass(hass)
-    hass.config_entries.async_update_entry(
-        mock_config_entry,
-        data={
-            **mock_config_entry.data,
-            CONF_TRACKED_ENTITIES: [
-                TRACKED_ENTITY_ID,
-                "sensor.no_device",
-                "sensor.wired",
-                "sensor.no_mac",
-            ],
-        },
-    )
-    other_entry = MockConfigEntry(domain="bthome", entry_id="bthome-entry")
-    other_entry.add_to_hass(hass)
-    device = device_registry.async_get_or_create(
-        config_entry_id=other_entry.entry_id,
-        connections={(dr.CONNECTION_BLUETOOTH, "aa:bb:cc:dd:ee:01")},
-        manufacturer="b-parasite",
-        model="v2",
-        name="Monstera sensor",
-    )
-    entity_registry.async_get_or_create(
-        "sensor",
-        "bthome",
-        "moisture-1",
-        suggested_object_id="monstera_soil",
-        device_id=device.id,
-        config_entry=other_entry,
-    )
-    wired = device_registry.async_get_or_create(
-        config_entry_id=other_entry.entry_id,
-        connections={(dr.CONNECTION_NETWORK_MAC, "10:20:30:40:50:60")},
-        name="Wired sensor",
-    )
-    entity_registry.async_get_or_create(
-        "sensor",
-        "bthome",
-        "wired-1",
-        suggested_object_id="wired",
-        device_id=wired.id,
-        config_entry=other_entry,
-    )
-    no_mac = device_registry.async_get_or_create(
-        config_entry_id=other_entry.entry_id,
-        identifiers={("bthome", "no-mac")},
-        name="Sensor without MAC",
-    )
-    entity_registry.async_get_or_create(
-        "sensor",
-        "bthome",
-        "no-mac-1",
-        suggested_object_id="no_mac",
-        device_id=no_mac.id,
-        config_entry=other_entry,
-    )
-    await setup_integration(hass, mock_config_entry)
+    """Test the demo toggle creates the demo plant when the team has none."""
+    with patch(
+        "homeassistant.components.plant_ranger.helpers.random.uniform",
+        return_value=0,
+    ):
+        await setup_integration(hass, mock_demo_config_entry)
 
-    caplog.set_level(logging.DEBUG, logger="homeassistant.components.plant_ranger")
-    hass.states.async_set(TRACKED_ENTITY_ID, "40", {"unit_of_measurement": "%"})
-    hass.states.async_set("sensor.no_device", "1")
-    hass.states.async_set("sensor.wired", "2")
-    hass.states.async_set("sensor.no_mac", "3")
-    hass.states.async_set("sensor.untracked", "1")
+    mock_client.register_sensor.assert_awaited_once_with(
+        TEAM_ID, DEMO_MAC, "Demo Monstera"
+    )
+    assert device_registry.async_get_device_by_identifier(
+        (DOMAIN, NEW_PLANT_ID), mock_demo_config_entry.entry_id
+    )
+    assert hass.states.get("sensor.demo_monstera_moisture").state == "45.0"
+
+
+async def test_demo_plant_present(
+    hass: HomeAssistant,
+    mock_demo_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    team: Team,
+) -> None:
+    """Test the demo toggle leaves a team that has the demo plant alone."""
+    demo_plant = PlantSummary(id="plant-demo", name="Demo", mac_address=DEMO_MAC)
+    mock_client.get_team.return_value = Team(
+        id=team.id, plants=[*team.plants, demo_plant], bridges=team.bridges
+    )
+    await setup_integration(hass, mock_demo_config_entry)
+
+    mock_client.register_sensor.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "side_effect",
+    [
+        pytest.param(PlantRangerError, id="error"),
+        pytest.param(PlantRangerForbiddenError, id="forbidden"),
+    ],
+)
+async def test_demo_plant_register_error(
+    hass: HomeAssistant,
+    mock_demo_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+    side_effect: type[Exception],
+) -> None:
+    """Test a demo plant that cannot be created is logged and retried."""
+    mock_client.register_sensor.side_effect = side_effect
+    await setup_integration(hass, mock_demo_config_entry)
+    assert mock_demo_config_entry.state is ConfigEntryState.LOADED
+
+    freezer.tick(SCAN_INTERVAL * 2)
+    async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
-    assert (
-        f"Sensor update for {TRACKED_ENTITY_ID} (MAC: aa:bb:cc:dd:ee:01): 40"
-        in caplog.text
-    )
-    assert "Sensor update for sensor.wired (MAC: 10:20:30:40:50:60): 2" in caplog.text
-    assert "Sensor update for sensor.no_device: " in caplog.text
-    assert "Sensor update for sensor.no_mac: " in caplog.text
-    assert "sensor.untracked" not in caplog.text
+    assert caplog.text.count("Could not create the demo plant") == 2
+    assert mock_client.register_sensor.await_count == 2
 
-    # Unchanged (attribute-only), unavailable and unknown states are ignored
-    caplog.clear()
-    hass.states.async_set(TRACKED_ENTITY_ID, "40", {"unit_of_measurement": "%", "x": 1})
-    hass.states.async_set(TRACKED_ENTITY_ID, STATE_UNAVAILABLE)
-    hass.states.async_set(TRACKED_ENTITY_ID, STATE_UNKNOWN)
-    await hass.async_block_till_done()
 
-    assert "Sensor update" not in caplog.text
+async def test_demo_plant_register_auth_error(
+    hass: HomeAssistant, mock_demo_config_entry: MockConfigEntry, mock_client: AsyncMock
+) -> None:
+    """Test a rejected token while creating the demo plant starts reauth."""
+    mock_client.register_sensor.side_effect = PlantRangerAuthError
+    await setup_integration(hass, mock_demo_config_entry)
+
+    assert mock_demo_config_entry.state is ConfigEntryState.SETUP_ERROR
+    flows = hass.config_entries.flow.async_progress()
+    assert len(flows) == 1
+    assert flows[0]["context"]["source"] == SOURCE_REAUTH

@@ -54,7 +54,8 @@ logger:
 
 Each config entry covers one Plant Ranger team and takes the team's name. Once signed
 in, **Configure** on the entry offers a demo plant with changing readings for building
-automations without hardware.
+automations without hardware. The plant is created in the Plant Ranger account, counts
+toward the plan's plant limit, and stays after the option is turned off.
 
 To test against a local Plant Ranger stack, set these before `hass` (they are read by the
 `plantranger` library, so the integration needs no changes):
@@ -86,8 +87,10 @@ The tests mock the API client, so they need no server.
 |---|---|
 | `api.py` | Adapts Home Assistant's `OAuth2Session` to the library's `AbstractAuth` |
 | `application_credentials.py` | Authorize and token URLs for the credentials flow |
-| `config_flow.py` | OAuth flow, reauth, reconfigure, options (demo toggle) |
+| `config_flow.py` | OAuth flow, reauth, reconfigure, options (demo toggle), Add plant subentry flow |
+| `helpers.py` | Finds BTHome plant sensors in the device and entity registries |
 | `coordinator.py` | Polling, plant/bridge maps, stale device removal, demo plant |
+| `forwarder.py` | Sends BTHome sensor readings and demo plant readings to Plant Ranger |
 | `entity.py` | Base plant and bridge entities and their `DeviceInfo` |
 | `sensor.py`, `binary_sensor.py` | Entity descriptions and platform setup |
 | `diagnostics.py` | Config entry diagnostics, tokens and MACs redacted |

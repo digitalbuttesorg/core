@@ -1,6 +1,8 @@
 {
   "domain": "plant_ranger",
   "name": "Plant Ranger",
+  "after_dependencies": ["bluetooth"],
+  "categories": ["garden_plants"],
   "codeowners": ["@digitalbuttesorg"],
   "config_flow": true,
   "dependencies": ["application_credentials"],
@@ -9,5 +11,5 @@
   "iot_class": "cloud_polling",
   "loggers": ["plantranger"],
   "quality_scale": "bronze",
-  "requirements": ["plantranger==0.1.0"]
+  "requirements": ["plantranger==0.2.0rc3"]
 }

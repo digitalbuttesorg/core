@@ -4,30 +4,82 @@ from collections.abc import Mapping
 import logging
 from typing import Any, override
 
-from plantranger import PlantRangerAuthError, PlantRangerClient, PlantRangerError
-import voluptuous as vol
+from aiohttp import ClientError
+from plantranger import (
+    SENSOR_STATUS_IN_TEAM,
+    SENSOR_STATUS_OTHER_TEAM,
+    SENSOR_STATUS_UNREGISTERED,
+    PlantRangerAccountActionError,
+    PlantRangerAuthError,
+    PlantRangerClient,
+    PlantRangerConnectionError,
+    PlantRangerError,
+    PlantRangerForbiddenError,
+)
+import probatio
 
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
     SOURCE_RECONFIGURE,
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlowResult,
+    ConfigSubentryFlow,
     OptionsFlow,
+    SubentryFlowResult,
 )
-from homeassistant.const import CONF_ACCESS_TOKEN, CONF_TOKEN
+from homeassistant.const import (
+    CONF_ACCESS_TOKEN,
+    CONF_DEVICE_ID,
+    CONF_LOCATION,
+    CONF_MAC,
+    CONF_NAME,
+    CONF_TOKEN,
+)
 from homeassistant.core import callback
+from homeassistant.exceptions import (
+    OAuth2TokenRequestError,
+    OAuth2TokenRequestReauthError,
+)
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.selector import BooleanSelector
+from homeassistant.helpers.selector import (
+    BooleanSelector,
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+    TextSelector,
+)
 
 from .api import SimpleAuth, async_import_built_in_credential
-from .const import CONF_ENABLE_DEMO, DEFAULT_TITLE, DOMAIN
+from .const import (
+    CONF_ENABLE_DEMO,
+    CONF_PLANT_ID,
+    DEFAULT_TITLE,
+    DOMAIN,
+    SUBENTRY_TYPE_PLANT,
+)
+from .coordinator import PlantRangerConfigEntry
+from .helpers import async_get_bthome_plant_devices
 
 _LOGGER = logging.getLogger(__name__)
 
-OPTIONS_SCHEMA = vol.Schema(
-    {vol.Required(CONF_ENABLE_DEMO, default=False): BooleanSelector()}
+OPTIONS_SCHEMA = probatio.Schema(
+    {probatio.Required(CONF_ENABLE_DEMO, default=False): BooleanSelector()}
 )
+
+
+def _error_key(err: Exception) -> str:
+    """Return the form error for a failed Plant Ranger call."""
+    if isinstance(err, PlantRangerAccountActionError):
+        return "account_action_required"
+    if isinstance(
+        err, (PlantRangerConnectionError, OAuth2TokenRequestError, ClientError)
+    ):
+        return "cannot_connect"
+    _LOGGER.exception("Unexpected error from Plant Ranger")
+    return "unknown"
 
 
 class PlantRangerFlowHandler(
@@ -49,6 +101,15 @@ class PlantRangerFlowHandler(
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Return the options flow."""
         return PlantRangerOptionsFlowHandler()
+
+    @classmethod
+    @callback
+    @override
+    def async_get_supported_subentry_types(
+        cls, config_entry: ConfigEntry
+    ) -> dict[str, type[ConfigSubentryFlow]]:
+        """Return subentries supported by this integration."""
+        return {SUBENTRY_TYPE_PLANT: PlantSubentryFlowHandler}
 
     @override
     async def async_step_user(
@@ -131,4 +192,150 @@ class PlantRangerOptionsFlowHandler(OptionsFlow):
             data_schema=self.add_suggested_values_to_schema(
                 OPTIONS_SCHEMA, self.config_entry.options
             ),
+        )
+
+
+class PlantSubentryFlowHandler(ConfigSubentryFlow):
+    """Handle adding a BTHome plant sensor as a subentry."""
+
+    _mac: str
+    _name: str
+    _plant_id: str
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Let the user pick a BTHome plant sensor."""
+        entry: PlantRangerConfigEntry = self._get_entry()
+        if entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="entry_not_loaded")
+
+        added_macs = {subentry.data[CONF_MAC] for subentry in entry.subentries.values()}
+        # DeviceSelector can't exclude devices, so offer only the ones not yet added.
+        devices = {
+            device.id: (device.name_by_user or device.name or mac, mac)
+            for mac, device in async_get_bthome_plant_devices(self.hass).items()
+            if mac not in added_macs
+        }
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            # It may have been added, disabled or removed since the form was shown.
+            if (selected := devices.get(user_input[CONF_DEVICE_ID])) is None:
+                return self.async_abort(reason="device_unavailable")
+            name, mac = selected
+            try:
+                sensor = await entry.runtime_data.client.get_sensor(
+                    entry.unique_id, mac
+                )
+            except PlantRangerForbiddenError:
+                return self.async_abort(reason="forbidden")
+            except PlantRangerAuthError, OAuth2TokenRequestReauthError:
+                entry.async_start_reauth(self.hass)
+                return self.async_abort(reason="reauth_required")
+            except (PlantRangerError, OAuth2TokenRequestError, ClientError) as err:
+                errors["base"] = _error_key(err)
+            else:
+                self._mac = mac
+                if sensor.status == SENSOR_STATUS_UNREGISTERED:
+                    self._name = name
+                    return await self.async_step_plant()
+                if sensor.status == SENSOR_STATUS_IN_TEAM:
+                    if sensor.plant_id is None:
+                        return self.async_abort(reason="unknown")
+                    self._name = sensor.plant_name or name
+                    self._plant_id = sensor.plant_id
+                    return await self.async_step_confirm_existing()
+                if sensor.status == SENSOR_STATUS_OTHER_TEAM:
+                    return self.async_abort(reason="sensor_in_other_team")
+                return self.async_abort(reason="not_a_sensor")
+
+        if not devices:
+            return self.async_abort(reason="no_devices")
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(CONF_DEVICE_ID): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[
+                                SelectOptionDict(value=device_id, label=name)
+                                for device_id, (name, _) in devices.items()
+                            ],
+                            mode=SelectSelectorMode.DROPDOWN,
+                            sort=True,
+                        )
+                    )
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_plant(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Let the user name the plant created for the sensor."""
+        entry: PlantRangerConfigEntry = self._get_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if not (name := user_input[CONF_NAME].strip()):
+                errors[CONF_NAME] = "name_required"
+            else:
+                try:
+                    plant = await entry.runtime_data.client.register_sensor(
+                        entry.unique_id,
+                        self._mac,
+                        name,
+                        location=user_input.get(CONF_LOCATION, "").strip() or None,
+                    )
+                except PlantRangerForbiddenError:
+                    return self.async_abort(reason="forbidden")
+                except PlantRangerAuthError, OAuth2TokenRequestReauthError:
+                    entry.async_start_reauth(self.hass)
+                    return self.async_abort(reason="reauth_required")
+                except (
+                    PlantRangerError,
+                    OAuth2TokenRequestError,
+                    ClientError,
+                ) as err:
+                    errors["base"] = _error_key(err)
+                else:
+                    return self._async_create_plant(plant.id, plant.name or name)
+
+        return self.async_show_form(
+            step_id="plant",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema(
+                    {
+                        probatio.Required(CONF_NAME): TextSelector(),
+                        probatio.Optional(CONF_LOCATION): TextSelector(),
+                    }
+                ),
+                user_input or {CONF_NAME: self._name},
+            ),
+            errors=errors,
+        )
+
+    async def async_step_confirm_existing(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Confirm linking a sensor that already has a plant in the team."""
+        if user_input is not None:
+            return self._async_create_plant(self._plant_id, self._name)
+
+        return self.async_show_form(
+            step_id="confirm_existing",
+            description_placeholders={"plant_name": self._name},
+        )
+
+    @callback
+    def _async_create_plant(self, plant_id: str, name: str) -> SubentryFlowResult:
+        """Create the subentry that links the sensor to its plant."""
+        return self.async_create_entry(
+            title=name,
+            data={
+                CONF_MAC: self._mac,
+                CONF_PLANT_ID: plant_id,
+            },
+            unique_id=plant_id,
         )
