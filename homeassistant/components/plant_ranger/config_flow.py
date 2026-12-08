@@ -16,7 +16,7 @@ from plantranger import (
     PlantRangerError,
     PlantRangerForbiddenError,
 )
-import voluptuous as vol
+import probatio
 
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
@@ -65,8 +65,8 @@ from .helpers import async_get_bthome_plant_devices
 
 _LOGGER = logging.getLogger(__name__)
 
-OPTIONS_SCHEMA = vol.Schema(
-    {vol.Required(CONF_ENABLE_DEMO, default=False): BooleanSelector()}
+OPTIONS_SCHEMA = probatio.Schema(
+    {probatio.Required(CONF_ENABLE_DEMO, default=False): BooleanSelector()}
 )
 
 
@@ -254,9 +254,9 @@ class PlantSubentryFlowHandler(ConfigSubentryFlow):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(CONF_DEVICE_ID): SelectSelector(
+                    probatio.Required(CONF_DEVICE_ID): SelectSelector(
                         SelectSelectorConfig(
                             options=[
                                 SelectOptionDict(value=device_id, label=name)
@@ -305,10 +305,10 @@ class PlantSubentryFlowHandler(ConfigSubentryFlow):
         return self.async_show_form(
             step_id="plant",
             data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(
+                probatio.Schema(
                     {
-                        vol.Required(CONF_NAME): TextSelector(),
-                        vol.Optional(CONF_LOCATION): TextSelector(),
+                        probatio.Required(CONF_NAME): TextSelector(),
+                        probatio.Optional(CONF_LOCATION): TextSelector(),
                     }
                 ),
                 user_input or {CONF_NAME: self._name},
